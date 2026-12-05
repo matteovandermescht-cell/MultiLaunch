@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+
+.venv/
+venv/
+gui_run.log
+test_out.log

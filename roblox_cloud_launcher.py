@@ -17,6 +17,7 @@ Start:
     python roblox_cloud_launcher.py
 """
 
+import queue
 import random
 import threading
 import time
@@ -162,7 +163,7 @@ class PhoneCard(ctk.CTkFrame):
                      font=ctk.CTkFont(size=12), text_color=TEXT_DIM,
                      anchor="w").pack(fill="x")
         self.uptime_label = ctk.CTkLabel(info, text="Uptime: --:--:--",
-                                         font=ctk.CTkFont(size=12, family="Consolas"),
+                                         font=ctk.CTkFont(size=12, family="Monospace"),
                                          text_color=ACCENT_BLUE, anchor="w")
         self.uptime_label.pack(fill="x")
 
@@ -237,12 +238,20 @@ class RobloxCloudLauncher(ctk.CTk):
         self.cards = {}
         self._shutdown_flag = threading.Event()
 
+        # Thread-sichere Event-/Log-Pipeline:
+        # Worker-Threads schreiben NUR in diese Queue; der Main-Thread (bzw.
+        # der _pump_events-Loop) verarbeitet sie und ruft Tk-Funktionen auf.
+        # (Tk ist NICHT thread-safe -> niemals from a worker thread call.)
+        self._events = queue.Queue()
+
         self._build_header()
         self._build_body()
         self._build_log()
 
         # Timer fuer Uptime-Anzeige & Statistik-Refresh
         self.after(1000, self._tick)
+        # Schneller Pipeline-Timer: arbeitet Log-/UI-Events der Worker-Threads ab
+        self.after(50, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.log("System bereit. 5 Cloud-Geraete gefunden. Wähle 'Launch' um zu starten.")
 
@@ -314,30 +323,73 @@ class RobloxCloudLauncher(ctk.CTk):
         ctk.CTkButton(top, text="Clear", width=60, height=22,
                       fg_color="transparent", hover_color="#2a2a38",
                       text_color=TEXT_DIM,
-                      command=lambda: self.log_box.configure(state="normal") or
-                      self.log_box.delete("1.0", "end") or
-                      self.log_box.configure(state="disabled")).pack(side="right")
+                      command=self._clear_log).pack(side="right")
 
         self.log_box = ctk.CTkTextbox(log_frame, height=120, fg_color=BG_MAIN,
                                       text_color="#9fe8b8",
-                                      font=ctk.CTkFont(size=12, family="Consolas"),
+                                      font=ctk.CTkFont(size=12, family="Monospace"),
                                       wrap="word")
         self.log_box.pack(fill="x", padx=12, pady=(4, 12))
         self.log_box.configure(state="disabled")
 
-    # ---------------- Log ---------------- #
+    # ---------------- Log (thread-safe) ---------------- #
     def log(self, message):
-        def _append():
-            ts = datetime.now().strftime("%H:%M:%S")
+        """Darf aus JEDEM Thread aufgerufen werden (nur Queue-Push)."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._events.put(("log", f"[{ts}] {message}"))
+
+    def _clear_log(self):
+        try:
             self.log_box.configure(state="normal")
-            self.log_box.insert("end", f"[{ts}] {message}\n")
+            self.log_box.delete("1.0", "end")
+            self.log_box.configure(state="disabled")
+        except Exception:                       # noqa: BLE001
+            pass
+
+    def _append_log(self, line):
+        try:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", line + "\n")
             # Alte Zeilen abschneiden
             lines = int(float(self.log_box.index("end-1c").split(".")[0]))
             if lines > self.LOG_MAX_LINES:
                 self.log_box.delete("1.0", f"{lines - self.LOG_MAX_LINES}.0")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
-        self.after(0, _append)
+        except Exception:                       # noqa: BLE001
+            pass                                # Fenster wird gerade geschlossen
+
+    # ---------------- Event-Pipeline ---------------- #
+    def _drain_events(self, max_items=200, reschedule=True):
+        """Verarbeitet wartende Events im MAIN-THREAD (Tk-konform)."""
+        for _ in range(max_items):
+            try:
+                kind, payload = self._events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self._append_log(payload)
+            elif kind == "call":
+                try:
+                    payload()
+                except Exception:               # noqa: BLE001
+                    pass
+        if reschedule and not self._shutdown_flag.is_set():
+            self.after(50, self._drain_events)
+
+    def _run_in_main(self, fn):
+        """Fuehrt fn im Main-Thread aus (thread-safe, auch ohne mainloop)."""
+        self._events.put(("call", fn))
+
+    def _pump_events(self):
+        """Fallback-Schleife fuer Umgebungen ohne klassischen mainloop."""
+        while not self._shutdown_flag.is_set():
+            try:
+                self.update_idletasks()
+                self.update()
+            except Exception:                   # noqa: BLE001
+                break
+            time.sleep(0.03)
 
     # ---------------- Launch / Stop (threaded) ---------------- #
     def launch_phone(self, card):
@@ -360,7 +412,7 @@ class RobloxCloudLauncher(ctk.CTk):
                     card.set_status("Fehler")
                     self.log(f"[{phone.name}] ✘ Boot fehlgeschlagen – erneut versuchen.")
                 card.set_busy(False)
-            self.after(0, done)
+            self._run_in_main(done)
 
         threading.Thread(target=worker, daemon=True,
                          name=f"Boot-{phone.id}").start()
@@ -377,7 +429,7 @@ class RobloxCloudLauncher(ctk.CTk):
                 card.set_status("Offline")
                 card.set_busy(False)
                 self.log(f"[{phone.name}] Instanz gestoppt und Ressourcen freigegeben.")
-            self.after(0, done)
+            self._run_in_main(done)
 
         threading.Thread(target=worker, daemon=True,
                          name=f"Stop-{phone.id}").start()
@@ -396,25 +448,42 @@ class RobloxCloudLauncher(ctk.CTk):
     def _tick(self):
         if self._shutdown_flag.is_set():
             return
-        online = starting = 0
-        for phone in self.phones:
-            card = self.cards[phone.id]
-            if phone.status == "Online":
-                online += 1
-                card.update_uptime(phone.uptime_text)
-            elif phone.status == "Startet...":
-                starting += 1
-        self.stats_label.configure(
-            text=("🟢 Online: {}\n🔵 Startet: {}   ⚫ Offline: {}"
-                  .format(online, starting, len(self.phones) - online - starting)))
+        try:
+            online = starting = 0
+            for phone in self.phones:
+                card = self.cards[phone.id]
+                if phone.status == "Online":
+                    online += 1
+                    card.update_uptime(phone.uptime_text)
+                elif phone.status == "Startet...":
+                    starting += 1
+            self.stats_label.configure(
+                text=("● Online: {}   ● Startet: {}   ● Offline: {}"
+                      .format(online, starting,
+                              len(self.phones) - online - starting)))
+        except Exception:                       # noqa: BLE001
+            return                              # Fenster wird geschlossen
         self.after(1000, self._tick)
 
     def _on_close(self):
         self._shutdown_flag.set()
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception:                       # noqa: BLE001
+            pass
 
 
 # --------------------------------------------------------------------------- #
-if __name__ == "__main__":
+def run_app():
     app = RobloxCloudLauncher()
-    app.mainloop()
+    app.protocol("WM_DELETE_WINDOW", app._on_close)
+    try:
+        app.mainloop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app._shutdown_flag.set()
+
+
+if __name__ == "__main__":
+    run_app()
