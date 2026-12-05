@@ -248,11 +248,15 @@ class RobloxCloudLauncher(ctk.CTk):
         self._build_body()
         self._build_log()
 
-        # Timer fuer Uptime-Anzeige & Statistik-Refresh
+        # Timer fuer Uptime-Anzeige & Statistik-Refresh.
+        # _drain_events wird von _tick (alle 1000 ms) mit-aufgerufen und
+        # zusaetzlich per schneller Schleife alle 50 ms angestossen – so
+        # erscheinen Log-Zeilen der Boot-Threads sofort, ohne dass die GUI
+        # blockiert.
+        self._pipeline_running = False
         self.after(1000, self._tick)
-        # Schneller Pipeline-Timer: arbeitet Log-/UI-Events der Worker-Threads ab
-        self.after(50, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._start_pipeline()
         self.log("System bereit. 5 Cloud-Geraete gefunden. Wähle 'Launch' um zu starten.")
 
     # ---------------- Aufbau ---------------- #
@@ -360,8 +364,8 @@ class RobloxCloudLauncher(ctk.CTk):
             pass                                # Fenster wird gerade geschlossen
 
     # ---------------- Event-Pipeline ---------------- #
-    def _drain_events(self, max_items=200, reschedule=True):
-        """Verarbeitet wartende Events im MAIN-THREAD (Tk-konform)."""
+    def _drain_events(self, max_items=200):
+        """Einmal alle wartenden Events abarbeiten (MAIN-THREAD, Tk-konform)."""
         for _ in range(max_items):
             try:
                 kind, payload = self._events.get_nowait()
@@ -374,8 +378,21 @@ class RobloxCloudLauncher(ctk.CTk):
                     payload()
                 except Exception:               # noqa: BLE001
                     pass
-        if reschedule and not self._shutdown_flag.is_set():
-            self.after(50, self._drain_events)
+
+    def _start_pipeline(self):
+        """50-ms-Schleife: holt Worker-Events schnellstmoeglich in die GUI."""
+        if self._shutdown_flag.is_set() or self._pipeline_running:
+            return
+        self._pipeline_running = True
+
+        def loop():
+            if self._shutdown_flag.is_set():
+                self._pipeline_running = False
+                return
+            self._drain_events()
+            self.after(50, loop)
+
+        self.after(50, loop)
 
     def _run_in_main(self, fn):
         """Fuehrt fn im Main-Thread aus (thread-safe, auch ohne mainloop)."""
@@ -461,6 +478,7 @@ class RobloxCloudLauncher(ctk.CTk):
                 text=("● Online: {}   ● Startet: {}   ● Offline: {}"
                       .format(online, starting,
                               len(self.phones) - online - starting)))
+            self._drain_events()
         except Exception:                       # noqa: BLE001
             return                              # Fenster wird geschlossen
         self.after(1000, self._tick)

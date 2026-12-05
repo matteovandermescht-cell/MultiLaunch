@@ -9,7 +9,7 @@ import roblox_cloud_launcher as rcl
 def pump():
     app.update_idletasks()
     app.update()
-    app._drain_events(reschedule=False)
+    app._drain_events()
 
 def wait_for(cond, timeout=15.0, msg=""):
     end = time.time() + timeout
