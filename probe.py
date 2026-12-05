@@ -1,0 +1,10 @@
+import tkinter as tk, customtkinter as ctk
+r = ctk.CTk()
+r.overrideredirect(True)
+r.attributes("-topmost", True)
+print("before update:", r.tk.call("wm","attributes",r,"-topmost"))
+r.update_idletasks(); r.update()
+print("after  update:", r.tk.call("wm","attributes",r,"-topmost"))
+r2 = tk.Toplevel(r); r2.overrideredirect(True); r2.attributes("-topmost",True)
+r2.update()
+print("toplevel     :", r2.tk.call("wm","attributes",r2,"-topmost"))
